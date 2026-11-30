@@ -2,7 +2,7 @@ use cowboy_agent_client::{
     AgentAccess, AgentLaunchSpec, AgentWatchdogOptions, BackendConnector, Event, ModelInfo,
     PromptContent, PromptTurnCancellation, StopReason,
 };
-use cowboy_agent_codex::CodexBackendConnector;
+use cowboy_agent_codex::{CodexBackendConnector, CodexFullAccessBackendConnector};
 use serde_json::Value;
 use std::time::Duration;
 
@@ -119,6 +119,68 @@ async fn sessions_stream_approvals_and_reload() {
     assert_eq!(resume["params"]["sandbox"], "workspace-write");
     restored.close().await.unwrap();
 }
+#[tokio::test]
+async fn full_access_must_be_explicit_and_verified_on_start_and_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("log");
+    let cwd = dir.path().to_str().unwrap();
+    let connector = CodexFullAccessBackendConnector;
+    let mut launch = spec(&log, "full-access");
+    assert!(connector.connect(&launch).await.is_err());
+
+    launch.backend = connector.kind().into();
+    assert!(CodexBackendConnector.connect(&launch).await.is_err());
+    let mut client = connector.connect(&launch).await.unwrap().client;
+    assert_eq!(
+        client.new_session(cwd, &[], None).await.unwrap(),
+        "thread-1"
+    );
+    let requests = messages(&log);
+    let start = requests
+        .iter()
+        .find(|m| m["method"] == "thread/start")
+        .unwrap();
+    assert_eq!(start["params"]["sandbox"], "danger-full-access");
+    assert_eq!(start["params"]["approvalPolicy"], "never");
+    client.close().await.unwrap();
+
+    let mut resumed = connector.connect(&launch).await.unwrap().client;
+    resumed.load_session("thread-1", cwd, &[]).await.unwrap();
+    let requests = messages(&log);
+    let resume = requests
+        .iter()
+        .find(|m| m["method"] == "thread/resume")
+        .unwrap();
+    assert_eq!(resume["params"]["threadId"], "thread-1");
+    assert_eq!(resume["params"]["sandbox"], "danger-full-access");
+    assert_eq!(resume["params"]["approvalPolicy"], "never");
+    resumed.close().await.unwrap();
+
+    launch.args[1] = "normal".into();
+    let mut downgraded = connector.connect(&launch).await.unwrap().client;
+    assert!(
+        downgraded
+            .new_session(cwd, &[], None)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("requested full access")
+    );
+    assert!(!downgraded.is_connected());
+
+    launch.args[1] = "unsafe".into();
+    let mut interactive = connector.connect(&launch).await.unwrap().client;
+    assert!(
+        interactive
+            .load_session("thread-1", cwd, &[])
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("requested approval policy")
+    );
+    assert!(!interactive.is_connected());
+}
+
 #[tokio::test]
 async fn cancellation_interrupts_and_failed_turn_is_error() {
     for mode in ["cancel", "cancel-before-start", "error"] {

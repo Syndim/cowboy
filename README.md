@@ -325,6 +325,13 @@ progress is streamed, and cancellation interrupts the active turn. A response
 inactivity timeout kills the process and fails the turn; there is no automatic
 Codex turn recovery.
 
+For a trusted local workflow that explicitly needs unsandboxed commands, set
+`backend = "codex-app-server-full-access"` on that agent. Cowboy requests
+`danger-full-access` and `never` for approval policy on both thread creation and
+resume, and checks that Codex returned those settings. Commands can access
+files and credentials available to the OS account running Cowboy. Enable this
+backend only for workflows trusted with that access.
+
 Ordinary tests use a local mock and need no credentials or network. To run the
 opt-in live smoke test, install Codex CLI 0.171.0, authenticate with `codex
 login` or set `OPENAI_API_KEY`, ensure the selected model is available, and run:
