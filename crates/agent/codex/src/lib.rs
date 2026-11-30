@@ -19,88 +19,28 @@ impl BackendConnector for CodexBackendConnector {
         "codex-app-server"
     }
     async fn connect(&self, spec: &AgentLaunchSpec) -> anyhow::Result<ResolvedBackend> {
-        connect(spec, self.kind(), ThreadAccess::WorkspaceWrite)
-    }
-}
-
-/// Opt-in Codex connector for operator-managed full access.
-#[derive(Debug, Default)]
-pub struct CodexFullAccessBackendConnector;
-
-#[async_trait]
-impl BackendConnector for CodexFullAccessBackendConnector {
-    fn kind(&self) -> &str {
-        "codex-app-server-full-access"
-    }
-
-    async fn connect(&self, spec: &AgentLaunchSpec) -> anyhow::Result<ResolvedBackend> {
-        connect(spec, self.kind(), ThreadAccess::FullAccess)
-    }
-}
-
-fn connect(
-    spec: &AgentLaunchSpec,
-    kind: &str,
-    thread_access: ThreadAccess,
-) -> anyhow::Result<ResolvedBackend> {
-    anyhow::ensure!(spec.backend == kind, "wrong backend for Codex connector");
-    anyhow::ensure!(
-        spec.access == AgentAccess::Default,
-        "Codex app-server supports only default Cowboy access; restricted Cowboy access modes cannot be enforced"
-    );
-    anyhow::ensure!(
-        spec.startup_readiness.is_none(),
-        "Codex app-server does not support ACP startup readiness"
-    );
-    Ok(ResolvedBackend {
-        client: Box::new(CodexClient::new(spec.clone(), thread_access)),
-        model: spec.model.clone(),
-        agent: spec.agent.clone(),
-    })
-}
-
-#[derive(Clone, Copy)]
-enum ThreadAccess {
-    WorkspaceWrite,
-    FullAccess,
-}
-
-impl ThreadAccess {
-    fn requested(self) -> (&'static str, &'static str) {
-        match self {
-            Self::WorkspaceWrite => ("workspace-write", "on-request"),
-            Self::FullAccess => ("danger-full-access", "never"),
-        }
-    }
-
-    fn verify(self, result: &Value) -> anyhow::Result<()> {
-        let sandbox = result.pointer("/sandbox/type").and_then(Value::as_str);
-        match self {
-            Self::WorkspaceWrite => anyhow::ensure!(
-                matches!(sandbox, Some("workspaceWrite" | "readOnly")),
-                "Codex did not enforce a restricted sandbox"
-            ),
-            Self::FullAccess => anyhow::ensure!(
-                sandbox == Some("dangerFullAccess"),
-                "Codex did not enable the requested full access"
-            ),
-        }
-        let (_, approval_policy) = self.requested();
         anyhow::ensure!(
-            result.get("approvalPolicy").and_then(Value::as_str) == Some(approval_policy),
-            "Codex did not enforce the requested approval policy"
+            spec.backend == self.kind(),
+            "wrong backend for Codex connector"
         );
         anyhow::ensure!(
-            result.get("approvalsReviewer").and_then(Value::as_str) == Some("user"),
-            "Codex did not route approvals to Cowboy"
+            spec.access == AgentAccess::Default,
+            "Codex app-server supports only default access; restricted Cowboy access modes cannot be enforced"
         );
-        Ok(())
+        anyhow::ensure!(
+            spec.startup_readiness.is_none(),
+            "Codex app-server does not support ACP startup readiness"
+        );
+        Ok(ResolvedBackend {
+            client: Box::new(CodexClient::new(spec.clone())),
+            model: spec.model.clone(),
+            agent: spec.agent.clone(),
+        })
     }
 }
 
 struct CodexClient {
     spec: AgentLaunchSpec,
-    thread_access: ThreadAccess,
     process: Option<CodexProcess>,
     session: Option<String>,
     descriptor: Option<AgentSessionDescriptor>,
@@ -117,10 +57,9 @@ impl std::fmt::Debug for CodexClient {
     }
 }
 impl CodexClient {
-    fn new(spec: AgentLaunchSpec, thread_access: ThreadAccess) -> Self {
+    fn new(spec: AgentLaunchSpec) -> Self {
         Self {
             spec,
-            thread_access,
             process: None,
             session: None,
             descriptor: None,
@@ -240,15 +179,15 @@ impl CodexClient {
         let result = async {
             self.operation("initialize", json!({"clientInfo":{"name":"cowboy","title":"Cowboy","version":env!("CARGO_PKG_VERSION")},"capabilities":null})).await?;
             self.send(&json!({"method":"initialized"})).await?;
-            let (sandbox, approval_policy) = self.thread_access.requested();
-            let mut params = json!({"cwd":cwd_text,"approvalPolicy":approval_policy,"approvalsReviewer":"user","sandbox":sandbox});
+            // Leave sandbox and approval policy to the app server's configuration.
+            let mut params = json!({"cwd":cwd_text,"approvalsReviewer":"user"});
             if let Some(model) = model {
                 params["model"] = json!(model.id);
                 if let Some(provider) = &model.provider { params["modelProvider"] = json!(provider); }
             }
             let method = if let Some(id) = session { params["threadId"] = json!(id); "thread/resume" } else { "thread/start" };
             let result = self.operation(method, params).await?;
-            self.thread_access.verify(&result)?;
+            anyhow::ensure!(result.get("approvalsReviewer").and_then(Value::as_str) == Some("user"), "Codex did not route approvals to Cowboy");
             let id = result.pointer("/thread/id").and_then(Value::as_str).ok_or_else(|| anyhow::anyhow!("Codex thread response lacks an id"))?.to_owned();
             if let Some(expected) = session { anyhow::ensure!(id == expected, "Codex resumed a different thread"); }
             self.descriptor = Some(AgentSessionDescriptor { model: result.get("model").and_then(Value::as_str).map(str::to_owned), context: None, reasoning: result.get("reasoningEffort").and_then(Value::as_str).map(str::to_owned) });
