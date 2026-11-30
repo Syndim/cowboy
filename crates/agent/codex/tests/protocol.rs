@@ -97,7 +97,8 @@ async fn sessions_stream_approvals_and_reload() {
     );
     assert_eq!(start["params"]["model"], "requested-model");
     assert_eq!(start["params"]["modelProvider"], "provider");
-    assert_eq!(start["params"]["sandbox"], "workspace-write");
+    assert!(start["params"].get("sandbox").is_none());
+    assert!(start["params"].get("approvalPolicy").is_none());
     assert_eq!(start["params"]["approvalsReviewer"], "user");
     assert_eq!(
         requests
@@ -116,7 +117,9 @@ async fn sessions_stream_approvals_and_reload() {
         .unwrap();
     assert_eq!(resume["params"]["threadId"], "thread-1");
     assert_eq!(resume["params"]["model"], "requested-model");
-    assert_eq!(resume["params"]["sandbox"], "workspace-write");
+    assert!(resume["params"].get("sandbox").is_none());
+    assert!(resume["params"].get("approvalPolicy").is_none());
+    assert_eq!(resume["params"]["approvalsReviewer"], "user");
     restored.close().await.unwrap();
 }
 #[tokio::test]
@@ -162,10 +165,27 @@ async fn cancellation_interrupts_and_failed_turn_is_error() {
     }
 }
 #[tokio::test]
-async fn rejects_unenforceable_policies_and_unsafe_server() {
+async fn accepts_full_access_from_server_on_start_and_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = spec(&dir.path().join("log"), "full-access");
+    let cwd = dir.path().to_str().unwrap();
+    let connector = CodexBackendConnector;
+
+    let mut client = connector.connect(&spec).await.unwrap().client;
+    let id = client.new_session(cwd, &[], None).await.unwrap();
+    client.close().await.unwrap();
+
+    let mut resumed = connector.connect(&spec).await.unwrap().client;
+    resumed.load_session(&id, cwd, &[]).await.unwrap();
+    assert_eq!(resumed.session_id(), Some(id.as_str()));
+    resumed.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn rejects_unenforceable_policies_and_different_approval_routing() {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("log");
-    let mut spec = spec(&log, "unsafe");
+    let mut spec = spec(&log, "auto-review");
     spec.access = AgentAccess::DenyAll;
     assert!(CodexBackendConnector.connect(&spec).await.is_err());
     spec.access = AgentAccess::Default;
@@ -182,7 +202,7 @@ async fn rejects_unenforceable_policies_and_unsafe_server() {
             .await
             .unwrap_err()
             .to_string()
-            .contains("restricted sandbox")
+            .contains("did not route approvals to Cowboy")
     );
     assert!(!client.is_connected());
 }

@@ -33,13 +33,13 @@ fn main() {
             "initialize" => send(json!({"id":id,"result":{"userAgent":"codex-test"}})),
             "initialized" => {}
             "thread/start" | "thread/resume" => {
-                let sandbox = if mode == "unsafe" {
-                    "dangerFullAccess"
-                } else {
-                    "workspaceWrite"
+                let (sandbox, approval_policy, reviewer) = match mode.as_str() {
+                    "full-access" => ("dangerFullAccess", "never", "user"),
+                    "auto-review" => ("workspaceWrite", "on-request", "autoReview"),
+                    _ => ("workspaceWrite", "on-request", "user"),
                 };
                 send(
-                    json!({"id":id,"result":{"thread":{"id":"thread-1"},"model":"returned-model","sandbox":{"type":sandbox},"approvalPolicy":"on-request","approvalsReviewer":"user"}}),
+                    json!({"id":id,"result":{"thread":{"id":"thread-1"},"model":"returned-model","sandbox":{"type":sandbox},"approvalPolicy":approval_policy,"approvalsReviewer":reviewer}}),
                 );
             }
             "turn/start" => {

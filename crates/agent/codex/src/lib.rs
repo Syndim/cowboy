@@ -179,15 +179,14 @@ impl CodexClient {
         let result = async {
             self.operation("initialize", json!({"clientInfo":{"name":"cowboy","title":"Cowboy","version":env!("CARGO_PKG_VERSION")},"capabilities":null})).await?;
             self.send(&json!({"method":"initialized"})).await?;
-            let mut params = json!({"cwd":cwd_text,"approvalPolicy":"on-request","approvalsReviewer":"user","sandbox":"workspace-write"});
+            // Leave sandbox and approval policy to the app server's configuration.
+            let mut params = json!({"cwd":cwd_text,"approvalsReviewer":"user"});
             if let Some(model) = model {
                 params["model"] = json!(model.id);
                 if let Some(provider) = &model.provider { params["modelProvider"] = json!(provider); }
             }
             let method = if let Some(id) = session { params["threadId"] = json!(id); "thread/resume" } else { "thread/start" };
             let result = self.operation(method, params).await?;
-            anyhow::ensure!(matches!(result.pointer("/sandbox/type").and_then(Value::as_str), Some("workspaceWrite" | "readOnly")), "Codex did not enforce a restricted sandbox");
-            anyhow::ensure!(result.get("approvalPolicy").and_then(Value::as_str) == Some("on-request"), "Codex did not enforce the requested approval policy");
             anyhow::ensure!(result.get("approvalsReviewer").and_then(Value::as_str) == Some("user"), "Codex did not route approvals to Cowboy");
             let id = result.pointer("/thread/id").and_then(Value::as_str).ok_or_else(|| anyhow::anyhow!("Codex thread response lacks an id"))?.to_owned();
             if let Some(expected) = session { anyhow::ensure!(id == expected, "Codex resumed a different thread"); }
