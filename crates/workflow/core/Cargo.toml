@@ -7,7 +7,6 @@ license.workspace = true
 description = "Workflow domain model and core traits for Cowboy"
 
 [dependencies]
-anyhow.workspace = true
 async-trait.workspace = true
 chrono = { workspace = true, features = ["serde"] }
 serde = { workspace = true, features = ["derive"] }

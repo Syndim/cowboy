@@ -2631,14 +2631,33 @@ mod tests {
         if let Some(path) = std::env::var_os("CARGO_BIN_EXE_watchdog-fixture") {
             return PathBuf::from(path);
         }
+
+        let fixture_name = if cfg!(windows) {
+            "watchdog-fixture.exe"
+        } else {
+            "watchdog-fixture"
+        };
+        let test_executable = std::env::current_exe().unwrap();
+        let find_executable = || {
+            for directory in test_executable.ancestors().skip(1) {
+                for profile in ["debug", "release"] {
+                    let executable = directory.join(profile).join(fixture_name);
+                    if executable.is_file() {
+                        return Some(executable);
+                    }
+                }
+            }
+            None
+        };
+
+        if let Some(executable) = find_executable() {
+            return executable;
+        }
+
         let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
             .ancestors()
             .nth(3)
             .unwrap();
-        let executable = workspace.join("target/debug/watchdog-fixture");
-        if executable.is_file() {
-            return executable;
-        }
         let status = Command::new("cargo")
             .current_dir(workspace)
             .args([
@@ -2651,7 +2670,7 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success(), "build watchdog fixture for cleanup test");
-        executable
+        find_executable().expect("watchdog fixture exists after building")
     }
 
     fn wait_for_identity(identities: &Path) -> PathBuf {
