@@ -163,6 +163,22 @@ impl SqliteWorkflowStore {
         }
     }
 
+    async fn retry_read<T, F, Fut>(&self, mut operation: F) -> Result<T>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<T>>,
+    {
+        loop {
+            match operation().await {
+                Ok(value) => return Ok(value),
+                Err(Error::Sqlx(error)) if is_retryable_sqlx_error(&error) => {
+                    tokio::time::sleep(RETRY_BACKOFF).await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
     pub async fn save_run(&self, run: &Run) -> Result<()> {
         self.retry_write(|| async {
             let mut tx = self.pool.begin().await?;
@@ -254,12 +270,15 @@ impl SqliteWorkflowStore {
     }
 
     pub async fn load_run(&self, run_id: &str) -> Result<Run> {
-        let data = sqlx::query_scalar::<_, Vec<u8>>("SELECT data FROM runs WHERE run_id = ?")
-            .bind(run_id)
-            .fetch_optional(&self.pool)
-            .await?
-            .ok_or_else(|| Error::RunNotFound(run_id.to_string()))?;
-        decode_json(&data)
+        self.retry_read(|| async {
+            let data = sqlx::query_scalar::<_, Vec<u8>>("SELECT data FROM runs WHERE run_id = ?")
+                .bind(run_id)
+                .fetch_optional(&self.pool)
+                .await?
+                .ok_or_else(|| Error::RunNotFound(run_id.to_string()))?;
+            decode_json(&data)
+        })
+        .await
     }
 
     pub async fn list_runs(&self) -> Result<Vec<RunHead>> {
@@ -1725,6 +1744,29 @@ mod tests {
             }
         }
         println!("EVIDENCE prompt-order legal_outcomes=2 partial_state=false");
+    }
+
+    #[tokio::test]
+    async fn store_reads_retry_until_sqlite_lock_is_released() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteWorkflowStore::connect(dir.path().join("data.db"))
+            .await
+            .unwrap();
+        let persisted = run("run-read");
+        store.save_run(&persisted).await.unwrap();
+
+        let mut holder = store.pool().acquire().await.unwrap();
+        holder.execute("BEGIN IMMEDIATE").await.unwrap();
+        let task = tokio::spawn({
+            let store = store.clone();
+            let run_id = persisted.id.clone();
+            async move { store.load_run(&run_id).await }
+        });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        holder.execute("ROLLBACK").await.unwrap();
+
+        assert_eq!(task.await.unwrap().unwrap(), persisted);
+        println!("EVIDENCE store-read-retry completed=true reused_pool=true");
     }
 
     #[tokio::test]
