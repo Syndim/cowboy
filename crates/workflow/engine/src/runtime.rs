@@ -5583,9 +5583,10 @@ exit 0
 
             local decode = step("decode")
             decode.run = function(ctx)
-              local output = cowboy.command.stdout(ctx.prev, { max_bytes = 4096 })
+              local output = cowboy.command.output(ctx.prev, { max_stdout_bytes = 4096 })
               assert(output.ok, output.error)
-              local result = cowboy.json.decode(output.value)
+              assert(output.value.stderr == "")
+              local result = cowboy.json.decode(output.value.stdout)
               assert(result.ok, result.error)
               return action.status { status = "success", fields = result.value }
             end

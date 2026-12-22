@@ -444,7 +444,7 @@ Fields:
 - `args` (optional): array of string arguments; defaults to `{}`.
 - `stdin` (optional): UTF-8 string of at most 64 KiB, sent exactly as supplied before closing the input pipe. Omit it for closed stdin. Cowboy writes the input while draining output. A write error is reported in `stdin_error` and makes `success` false. Cowboy preserves the child's nonzero exit routing and uses the catch-all for a zero exit with a write error. Cowboy does not copy stdin into command result fields, but a program may echo it in its output.
 - `status_map` (optional): table mapping an exit code (integer or numeric-string key) to the output status used for that code. The catch-all `"_"` key covers any exit code without an exact match, plus spawn errors and timeouts, which have no exit code. Defaults to `{ ["0"] = "success", ["_"] = "failed" }`. A `status_map` missing a `"_"` entry falls back to `"failed"` for unmatched codes.
-- `timeout_ms` (optional): positive integer wall-clock deadline covering spawn, stdin delivery, parent exit, and full stdout/stderr drain. If execution outlasts the deadline, `success = false` and `timed_out = true` even if the parent exited with code 0. Captured prefixes remain available for diagnostics. A custom `"_" = "success"` can route a timeout to `success`, so use the execution fields or the checked stdout helper before consuming the output. On Unix Cowboy starts a separate process group and kills it on timeout, capture failure, or cancellation, including descendants that inherited pipes. On Windows Cowboy kills the direct child on timeout or cancellation but cannot guarantee descendant termination.
+- `timeout_ms` (optional): positive integer wall-clock deadline covering spawn, stdin delivery, parent exit, and full stdout/stderr drain. If execution outlasts the deadline, `success = false` and `timed_out = true` even if the parent exited with code 0. Captured prefixes remain available for diagnostics. A custom `"_" = "success"` can route a timeout to `success`, so use the execution fields or the checked command output helper before consuming the output. On Unix Cowboy starts a separate process group and kills it on timeout, capture failure, or cancellation, including descendants that inherited pipes. On Windows Cowboy kills the direct child on timeout or cancellation but cannot guarantee descendant termination.
 
 The host config can restrict programs with top-level `allowed_cmds`, for example
 `allowed_cmds = ["git", "cargo", "/usr/bin/printf"]`. Omitting it allows all
@@ -517,16 +517,18 @@ run_tests:on("success", summarize)
 run_tests:on("failed", diagnose)
 ```
 
-### `cowboy.command.stdout(previous, options)`
+### `cowboy.command.output(previous, options)`
 
-Pass `ctx.prev` to get stdout from a successful command with complete,
-untruncated output. The optional `max_bytes` field sets an additional
-nonnegative byte limit on the returned text.
+Pass `ctx.prev` to get stdout and stderr from a successful command with complete,
+untruncated output on both streams. The optional `max_stdout_bytes` and
+`max_stderr_bytes` fields set independent nonnegative limits on the returned text.
 
-Success returns `{ ok = true, value = text }`. Failure returns
-`{ ok = false, error = code }`. The codes are `invalid_result`,
-`invalid_options`, `timed_out`, `command_failed`, `stdout_truncated`,
-`stdout_incomplete`, and `stdout_too_large`.
+Success returns `{ ok = true, value = { stdout = ..., stderr = ... } }`.
+Failure returns `{ ok = false, error = code }`. The codes are `invalid_result`,
+`invalid_options`, `timed_out`, `command_failed`, and a stream-specific
+`stdout_*` or `stderr_*` code ending in `truncated`, `incomplete`, or
+`too_large`. Read `ctx.prev.fields.stdout` and `ctx.prev.fields.stderr`
+for diagnostics from a failed command.
 
 ### `cowboy.json.decode(text)` and `cowboy.json.encode(value)`
 
@@ -572,12 +574,12 @@ end
 
 local decode = step("decode")
 decode.run = function(ctx)
-  local output = cowboy.command.stdout(ctx.prev)
+  local output = cowboy.command.output(ctx.prev)
   if not output.ok then
     return action.fail { reason = output.error }
   end
 
-  local result = cowboy.json.decode(output.value)
+  local result = cowboy.json.decode(output.value.stdout)
   if not result.ok then
     return action.fail { reason = result.error }
   end
