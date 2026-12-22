@@ -1,11 +1,12 @@
 use mlua::{LightUserData, Lua, Value};
 
 use crate::Result;
-use crate::convert::json_to_lua_preserving_null;
+use crate::convert::{json_to_lua_preserving_null, lua_to_strict_json, mark_json_object};
 
 pub(crate) static JSON_NULL: u8 = 0;
 pub(crate) const MAX_JSON_DEPTH: usize = 64;
-const MAX_JSON_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_JSON_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_SAFE_JSON_FLOAT: f64 = 9_007_199_254_740_992.0;
 
 // serde_json rounds integer lexemes beyond u64 into f64. Check the original
 // lexemes before parsing so such integers cannot silently change value.
@@ -48,7 +49,7 @@ fn check_numbers(text: &[u8]) -> mlua::Result<()> {
             if lexeme.contains(['.', 'e', 'E'])
                 && lexeme
                     .parse::<f64>()
-                    .is_ok_and(|n| !n.is_finite() || n.abs() > 9_007_199_254_740_992.0)
+                    .is_ok_and(|n| !n.is_finite() || n.abs() > MAX_SAFE_JSON_FLOAT)
             {
                 return Err(mlua::Error::external(
                     "JSON number exceeds safe floating-point range",
@@ -64,23 +65,55 @@ fn check_numbers(text: &[u8]) -> mlua::Result<()> {
     Ok(())
 }
 
+fn decode(lua: &Lua, text: mlua::LuaString) -> mlua::Result<Value> {
+    let bytes = text.as_bytes();
+    if bytes.len() > MAX_JSON_BYTES {
+        return Err(mlua::Error::external("JSON input exceeds 64 KiB"));
+    }
+
+    check_numbers(&bytes)?;
+    let value = serde_json::from_slice(&bytes).map_err(mlua::Error::external)?;
+    json_to_lua_preserving_null(lua, &value, 0).map_err(mlua::Error::external)
+}
+
+fn encode(_: &Lua, value: Value) -> mlua::Result<String> {
+    let mut value = lua_to_strict_json(value).map_err(mlua::Error::external)?;
+    value.sort_all_objects();
+    let text = serde_json::to_string(&value).map_err(mlua::Error::external)?;
+    if text.len() > MAX_JSON_BYTES {
+        return Err(mlua::Error::external("JSON output exceeds 64 KiB"));
+    }
+
+    Ok(text)
+}
+
 pub(super) fn install(lua: &Lua, cowboy: &mlua::Table) -> Result<()> {
     let json = lua.create_table()?;
     json.set(
         "null",
         Value::LightUserData(LightUserData((&JSON_NULL as *const u8).cast_mut().cast())),
     )?;
+    json.set("decode", lua.create_function(decode)?)?;
     json.set(
-        "decode",
-        lua.create_function(|lua, text: mlua::LuaString| {
-            if text.as_bytes().len() > MAX_JSON_BYTES {
-                return Err(mlua::Error::external("JSON input exceeds 64 KiB"));
-            }
+        "try_decode",
+        lua.create_function(|lua, value: Value| {
+            let Value::String(text) = value else {
+                return Ok((Value::Nil, Some("expected a JSON string")));
+            };
 
-            check_numbers(text.as_bytes().as_ref())?;
-            let value: serde_json::Value =
-                serde_json::from_slice(text.as_bytes().as_ref()).map_err(mlua::Error::external)?;
-            json_to_lua_preserving_null(lua, &value, 0).map_err(mlua::Error::external)
+            match decode(lua, text) {
+                Ok(value) => Ok((value, None)),
+                Err(_) => Ok((Value::Nil, Some("invalid or unsupported JSON"))),
+            }
+        })?,
+    )?;
+    json.set("encode", lua.create_function(encode)?)?;
+    json.set(
+        "object",
+        lua.create_function(|lua, ()| {
+            let table = lua.create_table()?;
+            mark_json_object(lua, &table).map_err(mlua::Error::external)?;
+            Ok(table)
         })?,
     )?;
     cowboy.set("json", json)?;
@@ -105,6 +138,78 @@ mod tests {
                     "local s = step('decode')\ns.run = function(ctx)\n {expression}\nend\nreturn workflow('json', s)"
                 ),
             )]),
+        }
+    }
+
+    #[test]
+    fn encodes_sorted_json_with_empty_containers_and_null() {
+        let workflow = source(
+            r#"local json = cowboy.json
+local value = { z = {}, a = json.object(), items = {true, json.null, 42, "café"} }
+local encoded = json.encode(value)
+assert(encoded == '{"a":{},"items":[true,null,42,"café"],"z":[]}')
+assert(json.encode(json.decode(encoded)) == encoded)
+assert(json.encode(json.decode('9223372036854775807')) == '9223372036854775807')
+assert(json.encode(nil) == 'null')
+return action.status { status = 'success' }"#,
+        );
+        run_step(&workflow, "decode", serde_json::json!({})).unwrap();
+    }
+
+    #[test]
+    fn rejects_unsupported_or_unbounded_encode_values() {
+        for expression in [
+            "return cowboy.json.encode({[2] = 'sparse'})",
+            "return cowboy.json.encode({1, label = 'mixed'})",
+            "return cowboy.json.encode({[false] = 'invalid key'})",
+            "return cowboy.json.encode(1e100)",
+            "return cowboy.json.encode(0 / 0)",
+            "return cowboy.json.encode(string.char(255))",
+            "return cowboy.json.encode(string.rep(string.char(0), 12000))",
+            "local t = {}; t.self = t; return cowboy.json.encode(t)",
+            "local t = {}; for i = 1, 25 do t = {t, t} end; return cowboy.json.encode(t)",
+        ] {
+            let workflow = source(&format!(
+                "local function encode() {expression} end\nreturn action.status {{ status = encode() }}"
+            ));
+            assert!(
+                run_step(&workflow, "decode", serde_json::json!({})).is_err(),
+                "accepted {expression}"
+            );
+        }
+    }
+
+    #[test]
+    fn try_decode_returns_a_recoverable_error_and_preserves_false_and_null() {
+        let workflow = source(
+            r#"local json = cowboy.json
+local value, reason = json.try_decode(ctx.prev.fields.input)
+assert(value == nil and type(reason) == 'string')
+value, reason = json.try_decode('false')
+assert(value == false and reason == nil)
+value, reason = json.try_decode('null')
+assert(value == json.null and reason == nil)
+return action.status { status = 'retry', fields = { reason = 'correct the input' } }"#,
+        );
+        for input in [
+            serde_json::json!(42),
+            serde_json::json!("{} true"),
+            serde_json::json!(r#""\x""#),
+            serde_json::json!("9223372036854775808"),
+            serde_json::json!("x".repeat(64 * 1024 + 1)),
+            serde_json::json!(format!("{}0{}", "[".repeat(65), "]".repeat(65))),
+        ] {
+            let result = run_step(
+                &workflow,
+                "decode",
+                serde_json::json!({"prev": {"fields": {"input": input}}}),
+            )
+            .unwrap();
+            let StepAction::Status(status) = result.action else {
+                panic!("expected status action");
+            };
+
+            assert_eq!(status.status, "retry");
         }
     }
 

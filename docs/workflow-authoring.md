@@ -536,6 +536,23 @@ workflow-authored empty Lua tables retain their existing array interpretation.
 JSON integers outside Lua's signed 64-bit range are rejected instead of rounded;
 floating-point numbers with magnitude above 2^53 are rejected.
 
+Use `cowboy.json.try_decode(text)` when the workflow can recover from bad input.
+It returns the decoded value and `nil` on success, or `nil` and an error string
+on failure. It applies the same validation and limits as `decode`. A successful
+decode of `false` returns `false`, and `null` returns `cowboy.json.null`.
+
+`cowboy.json.encode(value)` returns compact UTF-8 JSON with object keys sorted
+at every level. It encodes strings, booleans, supported numbers, `nil`,
+`cowboy.json.null`, and tables. Tables with string keys become objects. Tables
+with consecutive integer keys starting at 1 become arrays. Decoded empty
+objects stay objects. A plain empty Lua table encodes as `[]`. Use
+`cowboy.json.object()` to create an empty object, which can then be populated
+with string keys.
+
+Encoding raises a Lua error for unsupported values, mixed or sparse table
+keys, invalid UTF-8, non-finite floats or floats with magnitude above 2^53.
+The same 64 KiB and 64-level limits apply to encoded output.
+
 ```lua
 local fetch = step("fetch")
 fetch.run = function(ctx)
