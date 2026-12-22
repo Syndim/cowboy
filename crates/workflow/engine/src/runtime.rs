@@ -5577,8 +5577,9 @@ exit 0
 
             local decode = step("decode")
             decode.run = function(ctx)
-              local data = cowboy.json.decode(ctx.prev.fields.stdout)
-              return action.status { status = "success", fields = data }
+              local result = cowboy.json.decode(ctx.prev.fields.stdout)
+              assert(result.ok, result.error)
+              return action.status { status = "success", fields = result.value }
             end
 
             local inspect = step("inspect")

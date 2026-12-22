@@ -9,7 +9,7 @@ use cowboy_workflow_core::{
 use mlua::{Lua, Table, Value};
 use serde_json::{Map, Number};
 
-use crate::api::json::{JSON_NULL, MAX_JSON_DEPTH};
+use crate::api::json::{JSON_NULL, MAX_JSON_BYTES, MAX_JSON_DEPTH, MAX_SAFE_JSON_FLOAT};
 use crate::{Error, Result};
 
 pub(crate) fn workflow_from_value(
@@ -732,6 +732,37 @@ fn expect_table(value: Value, path: &str) -> Result<Table> {
 static JSON_OBJECT: u8 = 0;
 
 fn lua_to_json(value: Value) -> Result<serde_json::Value> {
+    convert_json_value(value, 0, &mut None)
+}
+
+pub(crate) fn lua_to_strict_json(value: Value) -> Result<serde_json::Value> {
+    convert_json_value(value, 0, &mut Some(MAX_JSON_BYTES))
+}
+
+fn charge_json_bytes(remaining: &mut Option<usize>, bytes: usize) -> Result<()> {
+    if let Some(remaining) = remaining {
+        *remaining = remaining
+            .checked_sub(bytes)
+            .ok_or_else(|| Error::UnsupportedValue("JSON output exceeds 64 KiB".to_string()))?;
+    }
+
+    Ok(())
+}
+
+fn convert_json_value(
+    value: Value,
+    depth: usize,
+    remaining: &mut Option<usize>,
+) -> Result<serde_json::Value> {
+    if remaining.is_some() && depth > MAX_JSON_DEPTH {
+        return Err(Error::UnsupportedValue(
+            "JSON nesting exceeds 64 levels".to_string(),
+        ));
+    }
+
+    // Bound the tree before allocating it, including repeated references to
+    // the same Lua table. The encoder checks the exact serialized size too.
+    charge_json_bytes(remaining, 1)?;
     match value {
         Value::Nil => Ok(serde_json::Value::Null),
         Value::LightUserData(v) if v.0 == (&JSON_NULL as *const u8).cast_mut().cast() => {
@@ -739,16 +770,26 @@ fn lua_to_json(value: Value) -> Result<serde_json::Value> {
         }
         Value::Boolean(v) => Ok(serde_json::Value::Bool(v)),
         Value::Integer(v) => Ok(serde_json::Value::Number(v.into())),
+        Value::Number(v) if remaining.is_some() && v.abs() > MAX_SAFE_JSON_FLOAT => Err(
+            Error::UnsupportedValue("number exceeds safe JSON floating-point range".to_string()),
+        ),
         Value::Number(v) => Number::from_f64(v)
             .map(serde_json::Value::Number)
             .ok_or_else(|| Error::UnsupportedValue("non-finite number".to_string())),
-        Value::String(v) => Ok(serde_json::Value::String(v.to_str()?.to_string())),
-        Value::Table(table) => table_to_json(table),
+        Value::String(v) => {
+            charge_json_bytes(remaining, v.as_bytes().len())?;
+            Ok(serde_json::Value::String(v.to_str()?.to_string()))
+        }
+        Value::Table(table) => table_to_json(table, depth, remaining),
         _ => Err(Error::UnsupportedValue("lua value".to_string())),
     }
 }
 
-fn table_to_json(table: Table) -> Result<serde_json::Value> {
+fn table_to_json(
+    table: Table,
+    depth: usize,
+    remaining: &mut Option<usize>,
+) -> Result<serde_json::Value> {
     let decoded_object = table.metatable().is_some_and(|metatable| {
         metatable
             .raw_get::<bool>(Value::LightUserData(mlua::LightUserData(
@@ -764,25 +805,47 @@ fn table_to_json(table: Table) -> Result<serde_json::Value> {
         let (key, value) = pair?;
         match key {
             Value::Integer(index) if index > 0 => {
-                array_items.insert(index as usize, lua_to_json(value)?);
+                if remaining.is_some() && usize::try_from(index).is_err() {
+                    return Err(Error::UnsupportedValue(
+                        "invalid JSON array index".to_string(),
+                    ));
+                }
+
+                array_items.insert(
+                    index as usize,
+                    convert_json_value(value, depth + 1, remaining)?,
+                );
             }
             Value::String(key) => {
                 is_array = false;
-                object.insert(key.to_str()?.to_string(), lua_to_json(value)?);
+                charge_json_bytes(remaining, key.as_bytes().len())?;
+                object.insert(
+                    key.to_str()?.to_string(),
+                    convert_json_value(value, depth + 1, remaining)?,
+                );
+            }
+            _ if remaining.is_some() => {
+                return Err(Error::UnsupportedValue(
+                    "invalid JSON table key".to_string(),
+                ));
             }
             _ => {
                 is_array = false;
             }
         }
     }
-    if is_array && !decoded_object {
-        let len = array_items.len();
-        if array_items.keys().copied().eq(1..=len) {
-            return Ok(serde_json::Value::Array(
-                array_items.into_values().collect(),
-            ));
-        }
+    if is_array && !decoded_object && array_items.keys().copied().eq(1..=array_items.len()) {
+        return Ok(serde_json::Value::Array(
+            array_items.into_values().collect(),
+        ));
     }
+
+    if remaining.is_some() && !array_items.is_empty() {
+        return Err(Error::UnsupportedValue(
+            "JSON tables need string keys or consecutive integer keys starting at 1".to_string(),
+        ));
+    }
+
     Ok(serde_json::Value::Object(object))
 }
 

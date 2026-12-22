@@ -516,17 +516,21 @@ run_tests:on("success", summarize)
 run_tests:on("failed", diagnose)
 ```
 
-### `cowboy.json.decode(text)`
+### `cowboy.json.decode(text)` and `cowboy.json.encode(value)`
 
-The public `cowboy` Lua module groups workflow utilities under submodules. Decode
-JSON command output with `cowboy.json.decode(ctx.prev.fields.stdout)`; the result
-contains Lua strings, booleans, numbers, arrays (1-based tables), and objects
-(string-keyed tables). JSON `null` is the distinct `cowboy.json.null` sentinel,
-including inside arrays and objects. Passing that sentinel in `action.status`
-fields persists JSON `null`; Lua `nil` removes a table entry. Only decode
-untruncated successful output. Invalid JSON, trailing content, inputs over 64
-KiB, or nesting over 64 levels raise a Lua error. This API does not expose
-`json` as a global or add filesystem/process access to the Lua sandbox.
+Both functions return a result table. Success returns `{ ok = true, value = ... }`.
+Invalid input returns `{ ok = false, error = "reason" }` so the step can choose
+how to handle it. Check `result.ok` before using `result.value`. Workflows that
+previously used the raw return value from `decode` must read `result.value` after
+checking `result.ok`.
+
+`decode` accepts a JSON string and produces Lua strings, booleans, numbers,
+arrays (1-based tables), and objects (string-keyed tables). JSON `null` is the
+distinct `cowboy.json.null` sentinel, including inside arrays and objects.
+Passing that sentinel in `action.status` fields persists JSON `null`. Lua `nil`
+removes a table entry. Only decode complete, untruncated output from a successful
+command. Decode returns an error for invalid JSON, trailing content, inputs
+over 64 KiB, or nesting over 64 levels.
 
 Decoded empty objects remain objects (`{}`), distinct from empty arrays (`[]`),
 including when nested in status fields and passed to subsequent steps. JSON
@@ -535,6 +539,18 @@ ordinary request/context nulls retain their Lua `nil` behavior. Ordinary
 workflow-authored empty Lua tables retain their existing array interpretation.
 JSON integers outside Lua's signed 64-bit range are rejected instead of rounded;
 floating-point numbers with magnitude above 2^53 are rejected.
+
+`cowboy.json.encode(value)` produces compact UTF-8 JSON with object keys sorted
+at every level. It encodes strings, booleans, supported numbers, `nil`,
+`cowboy.json.null`, and tables. Tables with string keys become objects. Tables
+with consecutive integer keys starting at 1 become arrays. Decoded empty
+objects stay objects. A plain empty Lua table encodes as `[]`. Use
+`cowboy.json.decode("{}").value` to obtain an empty object, which can then be
+populated with string keys.
+
+Encoding returns an error for unsupported values, mixed or sparse table keys,
+invalid UTF-8, non-finite floats, or floats with magnitude above 2^53.
+The same 64 KiB and 64-level limits apply to encoded output.
 
 ```lua
 local fetch = step("fetch")
@@ -545,11 +561,16 @@ end
 local decode = step("decode")
 decode.run = function(ctx)
   local output = ctx.prev.fields
-  if output.stdout_truncated then
-    return action.fail { reason = "JSON output truncated" }
+  if not output.success or output.stdout_truncated or output.stdout_incomplete then
+    return action.fail { reason = "Expected complete JSON command output" }
   end
 
-  local issue = cowboy.json.decode(output.stdout)
+  local result = cowboy.json.decode(output.stdout)
+  if not result.ok then
+    return action.fail { reason = result.error }
+  end
+
+  local issue = result.value
   return action.status {
     status = "success",
     fields = { number = issue.number, title = issue.title, milestone = issue.milestone }
