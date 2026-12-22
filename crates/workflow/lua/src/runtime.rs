@@ -508,6 +508,7 @@ mod tests {
         };
         assert_eq!(action.program, "true");
         assert!(action.args.is_empty());
+        assert_eq!(action.stdin, None);
         assert!(action.fields.is_empty());
         assert_eq!(action.status_map, default_command_status_map());
         assert_eq!(action.timeout_ms, None);
@@ -535,6 +536,11 @@ mod tests {
                 "non-string arg",
                 "return action.command { program = \"echo\", args = { 1 } }",
                 "args",
+            ),
+            (
+                "non-string stdin",
+                "return action.command { program = \"echo\", stdin = 42 }",
+                "stdin",
             ),
             (
                 "non-table status_map",

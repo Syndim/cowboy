@@ -119,6 +119,9 @@ impl FieldType {
     }
 }
 
+/// Maximum UTF-8 byte length of a command's optional standard input.
+pub const MAX_COMMAND_STDIN_BYTES: usize = 64 * 1024;
+
 /// Request to execute one command-line program directly, without a shell.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommandAction {
@@ -127,6 +130,9 @@ pub struct CommandAction {
     /// Exact argument vector passed to the program.
     #[serde(default)]
     pub args: Vec<String>,
+    /// Text written to standard input before closing the pipe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stdin: Option<String>,
     /// Workflow fields carried through the command result alongside command
     /// execution metadata.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -314,6 +320,7 @@ mod tests {
         let action = StepAction::Command(CommandAction {
             program: "printf".to_string(),
             args: vec!["hello".to_string()],
+            stdin: Some("example".to_string()),
             fields: Fields::from([(
                 "plan_doc".to_string(),
                 serde_json::json!("docs/plans/test.md"),
@@ -329,6 +336,7 @@ mod tests {
         assert_eq!(json["action"], "command");
         assert_eq!(json["program"], "printf");
         assert_eq!(json["args"], serde_json::json!(["hello"]));
+        assert_eq!(json["stdin"], "example");
         assert_eq!(json["fields"]["plan_doc"], "docs/plans/test.md");
         assert_eq!(
             json["status_map"],
@@ -347,6 +355,7 @@ mod tests {
         };
         assert_eq!(defaulted.program, "true");
         assert!(defaulted.args.is_empty());
+        assert_eq!(defaulted.stdin, None);
         assert!(defaulted.fields.is_empty());
         assert_eq!(defaulted.status_map, default_command_status_map());
         assert_eq!(defaulted.timeout_ms, None);
@@ -357,6 +366,7 @@ mod tests {
         let action = CommandAction {
             program: "echo".to_string(),
             args: Vec::new(),
+            stdin: None,
             fields: Fields::new(),
             status_map: BTreeMap::from([
                 ("0".to_string(), "clean".to_string()),
@@ -375,6 +385,7 @@ mod tests {
         let no_catch_all = CommandAction {
             program: "echo".to_string(),
             args: Vec::new(),
+            stdin: None,
             fields: Fields::new(),
             status_map: BTreeMap::from([("0".to_string(), "clean".to_string())]),
             timeout_ms: None,
@@ -628,6 +639,7 @@ mod tests {
             StepAction::Command(CommandAction {
                 program: "echo".to_string(),
                 args: Vec::new(),
+                stdin: None,
                 fields: Fields::new(),
                 status_map: default_command_status_map(),
                 timeout_ms: None,

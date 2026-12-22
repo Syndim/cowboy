@@ -5569,15 +5569,23 @@ exit 0
         let dir = tempfile::tempdir().unwrap();
         let workflow_dir = dir.path().join("workflows");
         fs::create_dir(&workflow_dir).unwrap();
-        fs::write(workflow_dir.join("json.lua"), r#"
+        fs::write(
+            workflow_dir.join("json.lua"),
+            r#"
             local command = step("command")
             command.run = function(ctx)
-              return action.command { program = "printf", args = { '{"items":[true,null,42],"absent":null,"nested":{"object":{},"array":[]}}' } }
+              return action.command {
+                program = "cat",
+                stdin = '{"items":[true,null,42],"absent":null,"nested":{"object":{},"array":[]}}',
+                timeout_ms = 5000,
+              }
             end
 
             local decode = step("decode")
             decode.run = function(ctx)
-              local result = cowboy.json.decode(ctx.prev.fields.stdout)
+              local output = cowboy.command.stdout(ctx.prev, { max_bytes = 4096 })
+              assert(output.ok, output.error)
+              local result = cowboy.json.decode(output.value)
               assert(result.ok, result.error)
               return action.status { status = "success", fields = result.value }
             end
@@ -5592,7 +5600,9 @@ exit 0
             command:on("success", decode)
             decode:on("success", inspect)
             return workflow("json", command)
-        "#).unwrap();
+        "#,
+        )
+        .unwrap();
         let runtime = runtime_for_workflow_dir(&dir, workflow_dir).await;
         let report = runtime
             .start_run_with_workflow("json", "check")
