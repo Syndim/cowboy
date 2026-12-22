@@ -180,6 +180,7 @@ mod tests {
             retries_used: 0,
             step: cowboy_workflow_core::StepState {
                 pending_workflow: None,
+                pending_delay: None,
                 next: "start".to_string(),
                 head: None,
                 executed: 0,

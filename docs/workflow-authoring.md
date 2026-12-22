@@ -141,10 +141,13 @@ Runtime context passed to `run(ctx)`:
 | `ctx.workflow.name` | Current workflow name. |
 | `ctx.workflow.head` | Workflow head step id. |
 | `ctx.current_step` | Current step id. |
+| `ctx.now_unix_ms` | UTC Unix time in milliseconds, sampled once before evaluating the current step. |
 | `ctx.step.id` | Current step id. |
 | `ctx.step.role` | Current step's configured role id, or `nil`. |
 | `ctx.step.properties` | Non-reserved fields from the step config. |
 | `ctx.prev` | Latest completed step output, including completed wait-for-input inputs, or `nil` on the first step. |
+| `ctx.prev.started_at_unix_ms` | Recorded start time of the previous step, in UTC Unix milliseconds. |
+| `ctx.prev.completed_at_unix_ms` | Recorded completion time of the previous step, in UTC Unix milliseconds, when available. |
 | `ctx.steps_executed` | Number of already-executed steps in the run. |
 | `ctx.system.os` | Host operating system (`std::env::consts::OS`), e.g. `linux`. |
 | `ctx.system.arch` | Host CPU architecture (`std::env::consts::ARCH`), e.g. `x86_64`. |
@@ -516,6 +519,31 @@ Route both success and failure statuses when the workflow should continue after 
 run_tests:on("success", summarize)
 run_tests:on("failed", diagnose)
 ```
+
+### `action.delay { duration_ms, status, fields }`
+
+Waits for a positive integer duration in milliseconds, up to 24 hours, then
+completes with the given `status` (defaults to `"success"`) and optional
+`fields`. Use a normal transition to continue after the delay.
+
+```lua
+local backoff = step("backoff")
+backoff.run = function(ctx)
+  return action.delay {
+    duration_ms = 1000,
+    status = "retry",
+    fields = { requested_at_unix_ms = ctx.now_unix_ms },
+  }
+end
+backoff:on("retry", retry_step)
+```
+
+Cowboy saves the delay and its start time before waiting. If execution is
+interrupted, resuming the same run waits only for the time remaining, or
+completes immediately if the deadline has passed. The delay uses one step
+visit across resumes. A backward clock adjustment caps the remaining wait
+at the configured duration. A running Cowboy process waits for the timer.
+After an interruption, resume the run to continue it.
 
 ### `cowboy.command.output(previous, options)`
 

@@ -773,6 +773,7 @@ mod tests {
             status,
             step: StepState {
                 pending_workflow: None,
+                pending_delay: None,
                 next: current_step.to_string(),
                 head: head.map(ToString::to_string),
                 executed: 0,

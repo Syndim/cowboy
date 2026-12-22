@@ -31,6 +31,7 @@ pub(crate) mod tests {
             retries_used: 2,
             step: StepState {
                 pending_workflow: None,
+                pending_delay: None,
                 next: "start".into(),
                 head: None,
                 executed: 1,

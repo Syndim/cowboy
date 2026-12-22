@@ -1224,6 +1224,7 @@ impl WorkflowRuntime {
             status: RunStatus::Running,
             step: StepState {
                 pending_workflow: None,
+                pending_delay: None,
                 next: definition.head.clone(),
                 head: None,
                 executed: 0,
@@ -1370,6 +1371,7 @@ impl WorkflowRuntime {
                     status: RunStatus::Running,
                     step: StepState {
                         pending_workflow: None,
+                        pending_delay: None,
                         next: definition.head.clone(),
                         head: None,
                         executed: 0,
@@ -5207,6 +5209,7 @@ done
             status,
             step: StepState {
                 pending_workflow: None,
+                pending_delay: None,
                 next: "start".to_string(),
                 head: None,
                 executed: 0,
@@ -5618,6 +5621,94 @@ exit 0
             output.fields["saved"],
             serde_json::json!({"items":[true,null,42],"absent":null,"nested":{"object":{},"array":[]}})
         );
+    }
+
+    #[tokio::test]
+    async fn delay_resumes_at_the_saved_deadline_without_a_second_visit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut runtime = runtime_for_inline_workflow(
+            &dir,
+            r#"
+            local delay = step("delay")
+            delay.run = function(ctx)
+              return action.delay {
+                duration_ms = 3000,
+                status = "ready",
+                fields = { requested_at = ctx.now_unix_ms },
+              }
+            end
+
+            local done = step("done")
+            done.run = function(ctx)
+              return action.status { status = "success", fields = {
+                requested_at = ctx.prev.fields.requested_at,
+                started_at = ctx.prev.started_at_unix_ms,
+                completed_at = ctx.prev.completed_at_unix_ms,
+              } }
+            end
+
+            delay:on("ready", done)
+            return workflow("aaa", delay)
+            "#,
+        )
+        .await;
+        runtime
+            .config
+            .config_sets
+            .get_mut("default")
+            .unwrap()
+            .max_visits_per_step = 1;
+        let config = runtime.config.clone();
+        let executing = runtime.clone();
+        let task =
+            tokio::spawn(async move { executing.start_run_with_workflow("aaa", "wait").await });
+        let (run_id, pending) = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                for entry in runtime.list_runs(None).await.unwrap() {
+                    let run = runtime.load_run(&entry.run_id).await.unwrap();
+                    if let Some(pending) = run.step.pending_delay {
+                        assert_eq!(run.step.executed, 1);
+                        assert_eq!(run.step.visits["delay"], 1);
+                        return (run.id, pending);
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("delay must be persisted while the step is still running");
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        runtime.store().unwrap().close().await;
+
+        let (started_at, due_at) = pending.timing().unwrap();
+        let remaining = (due_at - Utc::now()).to_std().unwrap_or_default();
+        tokio::time::sleep(remaining).await;
+
+        let rebuilt = WorkflowRuntime::new(config).await.unwrap();
+        let report = tokio::time::timeout(Duration::from_secs(2), rebuilt.resume_run(&run_id))
+            .await
+            .expect("an expired delay should complete without waiting again")
+            .unwrap();
+        assert_eq!(report.run.status, RunStatus::Completed);
+        assert_eq!(report.run.step.executed, 2);
+        assert_eq!(report.run.step.visits["delay"], 1);
+        assert!(report.run.step.pending_delay.is_none());
+        let store = rebuilt.store().unwrap();
+        let done = store
+            .load_step_record(report.run.step.head.as_ref().unwrap())
+            .await
+            .unwrap();
+        let delay = store
+            .load_step_record(done.prev.as_ref().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(delay.started_at, started_at);
+        assert_eq!(delay.input.context["due_at"], serde_json::json!(due_at));
+        let fields = done.output.unwrap().fields;
+        assert_eq!(fields["requested_at"], pending.fields["requested_at"]);
+        assert_eq!(fields["started_at"], started_at.timestamp_millis());
+        assert!(fields["completed_at"].as_i64().unwrap() >= due_at.timestamp_millis());
     }
 
     async fn runtime_for_inline_workflow(dir: &tempfile::TempDir, source: &str) -> WorkflowRuntime {
@@ -10028,6 +10119,7 @@ Recovery implementation review"#
             retries_used: 0,
             step: StepState {
                 pending_workflow: None,
+                pending_delay: None,
                 next: "start".to_string(),
                 head: None,
                 executed: 0,
@@ -12347,6 +12439,7 @@ return workflow("{label}", plan)
             status: RunStatus::Running,
             step: StepState {
                 pending_workflow: None,
+                pending_delay: None,
                 next: "start".to_string(),
                 head: None,
                 executed: 0,

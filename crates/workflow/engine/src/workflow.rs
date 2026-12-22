@@ -860,6 +860,7 @@ mod tests {
             retries_used: 0,
             step: StepState {
                 pending_workflow: None,
+                pending_delay: None,
                 next: "finish".to_string(),
                 head: None,
                 executed: 0,

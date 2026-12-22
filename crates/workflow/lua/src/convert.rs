@@ -1,9 +1,9 @@
 use std::collections::BTreeMap;
 
 use cowboy_workflow_core::{
-    AgentAction, AgentTaskContract, Choice, CommandAction, FailAction, Field, FieldType, Fields,
-    OutputSpec, RoleDefinition, StatusAction, StepAction, StepDefinition, StepTransitions,
-    WaitForInputAction, WorkflowAction, WorkflowCall, WorkflowDefinition,
+    AgentAction, AgentTaskContract, Choice, CommandAction, DelayAction, FailAction, Field,
+    FieldType, Fields, OutputSpec, RoleDefinition, StatusAction, StepAction, StepDefinition,
+    StepTransitions, WaitForInputAction, WorkflowAction, WorkflowCall, WorkflowDefinition,
     default_command_status_map,
 };
 use mlua::{Lua, Table, Value};
@@ -144,6 +144,24 @@ pub fn action_from_value(value: Value) -> Result<StepAction> {
             status_map: status_map_field(&table, &action)?,
             timeout_ms: optional_positive_timeout_ms(&table, &action)?,
         })),
+        "delay" => {
+            let duration_ms = match table.get("duration_ms")? {
+                Value::Integer(value) if value > 0 => value as u64,
+                _ => {
+                    return Err(Error::InvalidActionField {
+                        action,
+                        field: "duration_ms".to_string(),
+                        reason: "must be a positive integer".to_string(),
+                    });
+                }
+            };
+            let status =
+                optional_string(&table, "status")?.unwrap_or_else(|| "success".to_string());
+            let fields = action_fields(table.get::<Value>("fields")?, &action)?;
+            let delay =
+                DelayAction::new(duration_ms, status, fields).map_err(mlua::Error::external)?;
+            Ok(StepAction::Delay(delay))
+        }
         "status" => Ok(StepAction::Status(StatusAction {
             status: required_string(&table, &action, "status")?,
             fields: action_fields(table.get::<Value>("fields")?, &action)?,

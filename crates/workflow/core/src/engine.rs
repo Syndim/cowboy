@@ -50,7 +50,7 @@ where
     D: ActionDispatcher,
     P: StepActionProvider,
 {
-    if run.step.pending_workflow.is_none() {
+    if run.step.pending_workflow.is_none() && run.step.pending_delay.is_none() {
         enforce_budget(run, limits)?;
         increment_budget(run);
     }
@@ -115,19 +115,50 @@ where
         None => None,
     };
     let user_prompts = store.load_user_prompts(&run.id).await?;
-    let action = match &run.step.pending_workflow {
-        Some(action) => StepAction::Workflow(action.clone()),
-        None => provider.step_action(definition, run, step, prev_record.as_ref(), &user_prompts)?,
+    let mut action = match (&run.step.pending_workflow, &run.step.pending_delay) {
+        (Some(action), None) => StepAction::Workflow(action.clone()),
+        (None, Some(action)) => StepAction::Delay(action.clone()),
+        (None, None) => {
+            provider.step_action(definition, run, step, prev_record.as_ref(), &user_prompts)?
+        }
+        (Some(_), Some(_)) => {
+            return Err(WorkflowError::InvalidAction(
+                "run has conflicting pending actions".to_string(),
+            ));
+        }
     };
-    if let StepAction::Workflow(action) = &action {
-        action.validate()?;
-        if run.step.pending_workflow.is_none() {
-            run.step.pending_workflow = Some(action.clone());
-            run.updated_at = Utc::now();
-            if let Err(err) = store.save_run(run).await {
-                run.step.pending_workflow = None;
-                return Err(err);
+    let now = Utc::now();
+    let prepared = match &mut action {
+        StepAction::Workflow(action) => {
+            action.validate()?;
+            if run.step.pending_workflow.is_none() {
+                run.step.pending_workflow = Some(action.clone());
+                true
+            } else {
+                false
             }
+        }
+        StepAction::Delay(action) => {
+            let first_dispatch = run.step.pending_delay.is_none();
+            if first_dispatch {
+                action.start_at(now);
+            }
+            action.timing()?;
+            if first_dispatch {
+                run.step.pending_delay = Some(action.clone());
+            }
+            first_dispatch
+        }
+        _ => false,
+    };
+    if prepared {
+        let previous_updated_at = run.updated_at;
+        run.updated_at = now;
+        if let Err(err) = store.save_run(run).await {
+            run.step.pending_workflow = None;
+            run.step.pending_delay = None;
+            run.updated_at = previous_updated_at;
+            return Err(err);
         }
     }
     let role = match &action {
@@ -211,6 +242,7 @@ pub async fn apply_step_record<S: WorkflowStateStore + ?Sized>(
     };
     run.status = status.clone();
     let pending_workflow = run.step.pending_workflow.take();
+    let pending_delay = run.step.pending_delay.take();
     let hash = match store.commit_completed_step(run, &record).await {
         Ok(hash) => hash,
         Err(err) => {
@@ -218,6 +250,7 @@ pub async fn apply_step_record<S: WorkflowStateStore + ?Sized>(
             run.status = previous_status;
             run.updated_at = previous_updated_at;
             run.step.pending_workflow = pending_workflow;
+            run.step.pending_delay = pending_delay;
             return Err(err);
         }
     };
@@ -386,6 +419,34 @@ mod tests {
                     started_at: now,
                     completed_at: Some(now),
                 })),
+                StepAction::Delay(action) => {
+                    let (started_at, _) = action.timing()?;
+                    Ok(ActionResult::completed(StepRecord {
+                        id: context.step_record_id,
+                        prev: context.prev,
+                        step: context.step_id,
+                        action: "delay".to_string(),
+                        input: StepInput {
+                            prompt: None,
+                            context: Value::Null,
+                        },
+                        output: Some(StepOutput {
+                            status: action.status,
+                            fields: Value::Object(action.fields.into_iter().collect()),
+                            body: String::new(),
+                            raw: Value::Null,
+                        }),
+                        detail: StepDetail {
+                            backend: None,
+                            session_id: None,
+                            duration_ms: 0,
+                            turn_count: 0,
+                            usage: None,
+                        },
+                        started_at,
+                        completed_at: Some(now),
+                    }))
+                }
                 StepAction::Status(action) => Ok(ActionResult::completed(StepRecord {
                     id: context.step_record_id,
                     prev: context.prev,
@@ -745,6 +806,7 @@ mod tests {
             status: RunStatus::Running,
             step: StepState {
                 pending_workflow: None,
+                pending_delay: None,
                 next: "start".to_string(),
                 head: None,
                 executed: 0,
@@ -872,6 +934,37 @@ mod tests {
         assert!(executor.dispatched.lock().is_empty());
         assert!(run.step.pending_workflow.is_none());
         assert!(store.runs.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn failed_delay_commit_keeps_the_saved_schedule_and_visit() {
+        let store = MemoryStore::default();
+        *store.fail_commit.lock() = true;
+        let provider = StaticProvider::new(Vec::new());
+        let executor = NoopDispatcher::default();
+        let mut run = run();
+        let mut delay =
+            crate::DelayAction::new(1, "success".to_string(), Default::default()).unwrap();
+        delay.start_at(Utc::now());
+        run.step.pending_delay = Some(delay);
+        run.step.executed = 1;
+        run.step.visits.insert("start".to_string(), 1);
+        store.save_run(&run).await.unwrap();
+        let before = run.clone();
+
+        let error = execute_step(
+            &store,
+            &executor,
+            &provider,
+            &definition(),
+            &mut run,
+            &RunnerLimits::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("commit failed"));
+        assert_eq!(run, before);
+        assert_eq!(store.load_run(&run.id).await.unwrap(), before);
     }
 
     #[tokio::test]

@@ -492,6 +492,24 @@ mod tests {
     }
 
     #[test]
+    fn rejects_invalid_delay_durations() {
+        for duration in ["nil", "0", "-1", "1.5", "\"1000\"", "86400001"] {
+            let source = snapshot(&format!(
+                r#"
+                local step = step("wait")
+                step.run = function() return action.delay {{ duration_ms = {duration} }} end
+                return workflow("wf", step)
+                "#
+            ));
+            let error = run_step(&source, "wait", serde_json::json!({})).unwrap_err();
+            assert!(
+                error.to_string().contains("duration_ms"),
+                "{duration}: {error}"
+            );
+        }
+    }
+
+    #[test]
     fn command_action_defaults_optional_fields() {
         let source = snapshot(
             r#"

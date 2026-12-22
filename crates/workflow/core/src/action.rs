@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
@@ -19,6 +20,8 @@ pub enum StepAction {
     Agent(AgentAction),
     /// Run one command-line program directly with explicit arguments.
     Command(CommandAction),
+    /// Wait until a deadline captured before dispatch.
+    Delay(DelayAction),
     /// Complete the step immediately with a status and optional data.
     Status(StatusAction),
     /// Pause the run and wait for external input.
@@ -34,6 +37,7 @@ impl StepAction {
         match self {
             Self::Agent(_) => "agent",
             Self::Command(_) => "command",
+            Self::Delay(_) => "delay",
             Self::Status(_) => "status",
             Self::WaitForInput(_) => "wait_for_input",
             Self::Workflow(_) => "workflow",
@@ -167,6 +171,66 @@ pub fn default_command_status_map() -> BTreeMap<String, Status> {
         ("0".to_string(), "success".to_string()),
         ("_".to_string(), "failed".to_string()),
     ])
+}
+
+/// Wait for a bounded duration before completing with the supplied status and fields.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DelayAction {
+    pub duration_ms: u64,
+    pub status: Status,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fields: Fields,
+    /// Assigned by the engine before persisting the pending action.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    started_at: Option<DateTime<Utc>>,
+}
+
+impl DelayAction {
+    const MAX_DURATION_MS: u64 = 24 * 60 * 60 * 1000;
+
+    pub fn new(duration_ms: u64, status: Status, fields: Fields) -> Result<Self> {
+        let action = Self {
+            duration_ms,
+            status,
+            fields,
+            started_at: None,
+        };
+        action.validate()?;
+        Ok(action)
+    }
+
+    fn validate(&self) -> Result<()> {
+        if !(1..=Self::MAX_DURATION_MS).contains(&self.duration_ms) {
+            return Err(WorkflowError::InvalidAction(format!(
+                "delay duration_ms must be between 1 and {}",
+                Self::MAX_DURATION_MS
+            )));
+        }
+        if self.status.trim().is_empty() {
+            return Err(WorkflowError::InvalidAction(
+                "delay status must not be empty".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn start_at(&mut self, now: DateTime<Utc>) {
+        self.started_at = Some(now);
+    }
+
+    /// Return the original start and due time of a prepared delay.
+    pub fn timing(&self) -> Result<(DateTime<Utc>, DateTime<Utc>)> {
+        self.validate()?;
+        let started_at = self.started_at.ok_or_else(|| {
+            WorkflowError::InvalidAction("delay start was not recorded".to_string())
+        })?;
+        let due_at = started_at
+            .checked_add_signed(TimeDelta::milliseconds(self.duration_ms as i64))
+            .ok_or_else(|| {
+                WorkflowError::InvalidAction("delay deadline is out of range".to_string())
+            })?;
+        Ok((started_at, due_at))
+    }
 }
 
 /// Immediate non-agent step result.

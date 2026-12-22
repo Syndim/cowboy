@@ -338,6 +338,8 @@ fn previous_step_context(prev: Option<&StepRecord>) -> Value {
         "record_id": record.id,
         "step": record.step,
         "action": record.action,
+        "started_at_unix_ms": record.started_at.timestamp_millis(),
+        "completed_at_unix_ms": record.completed_at.map(|time| time.timestamp_millis()),
         "output": {
             "status": output.status,
             "fields": output.fields,
@@ -365,6 +367,7 @@ impl StepActionProvider for LuaStepActionProvider {
             "request": run.original_request,
             "user_inputs": user_inputs,
             "run_id": run.id,
+            "now_unix_ms": Utc::now().timestamp_millis(),
             "fields": run.fields,
             "workflow": {
                 "name": definition.name,
@@ -742,6 +745,7 @@ mod tests {
             retries_used: 0,
             step: cowboy_workflow_core::StepState {
                 pending_workflow: None,
+                pending_delay: None,
                 next: "start".to_string(),
                 head: None,
                 executed: 0,

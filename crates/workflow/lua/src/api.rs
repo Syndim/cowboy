@@ -190,6 +190,7 @@ pub fn install_workflow_api(lua: &Lua) -> Result<()> {
     for kind in [
         "agent",
         "command",
+        "delay",
         "status",
         "wait_for_input",
         "workflow",

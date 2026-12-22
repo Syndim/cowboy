@@ -123,6 +123,7 @@ async fn ensure_standalone_run(
                 status: RunStatus::Running,
                 step: StepState {
                     pending_workflow: None,
+                    pending_delay: None,
                     next: config.step_id.clone(),
                     head: None,
                     executed: 0,

@@ -1,5 +1,6 @@
 mod agent;
 mod command;
+mod delay;
 mod fail;
 mod status;
 mod wait_for_input;
@@ -83,6 +84,7 @@ where
     ) -> Result<ActionResult> {
         match action {
             StepAction::Command(action) => self.command.run(action, context).await,
+            StepAction::Delay(action) => delay::run(action, context).await,
             StepAction::Status(action) => Ok(self.status.run(action, context)),
             StepAction::Fail(action) => Ok(self.fail.run(action)),
             StepAction::WaitForInput(action) => Ok(self.wait_for_input.run(action, context)),
