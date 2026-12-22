@@ -849,7 +849,7 @@ fn table_to_json(
     Ok(serde_json::Value::Object(object))
 }
 
-pub(crate) fn mark_json_object(lua: &Lua, table: &Table) -> Result<()> {
+fn mark_json_object(lua: &Lua, table: &Table) -> Result<()> {
     let marker = lua.create_table()?;
     marker.raw_set(
         Value::LightUserData(mlua::LightUserData(
