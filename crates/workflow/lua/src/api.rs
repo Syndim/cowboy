@@ -1,17 +1,38 @@
+mod command;
 pub(crate) mod json;
 mod log;
 
 use std::collections::BTreeMap;
+use std::fmt::Display;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use mlua::{Lua, Value};
+use mlua::{IntoLua, Lua, Table, Value};
 use parking_lot::Mutex;
 
 use crate::imports::normalize_relative_path;
 use crate::{Error, Result};
 
 pub type SharedSources = Arc<Mutex<BTreeMap<String, String>>>;
+
+fn result_table(
+    lua: &Lua,
+    result: std::result::Result<impl IntoLua, impl Display>,
+) -> mlua::Result<Table> {
+    let table = lua.create_table_with_capacity(0, 2)?;
+    match result {
+        Ok(value) => {
+            table.raw_set("ok", true)?;
+            table.raw_set("value", value)?;
+        }
+        Err(error) => {
+            table.raw_set("ok", false)?;
+            table.raw_set("error", error.to_string())?;
+        }
+    }
+
+    Ok(table)
+}
 
 pub enum ImportMode {
     Filesystem {
@@ -26,6 +47,7 @@ pub enum ImportMode {
 pub fn install_workflow_api(lua: &Lua) -> Result<()> {
     let globals = lua.globals();
     let cowboy = lua.create_table()?;
+    command::install(lua, &cowboy)?;
     json::install(lua, &cowboy)?;
     log::install(lua, &cowboy)?;
     globals.set("cowboy", cowboy)?;

@@ -1,5 +1,6 @@
-use mlua::{IntoLua, LightUserData, Lua, Table, Value};
+use mlua::{LightUserData, Lua, Value};
 
+use super::result_table;
 use crate::Result;
 use crate::convert::{json_to_lua_preserving_null, lua_to_strict_json};
 
@@ -91,22 +92,6 @@ fn encode(value: Value) -> mlua::Result<String> {
     Ok(text)
 }
 
-fn json_result(lua: &Lua, result: mlua::Result<impl IntoLua>) -> mlua::Result<Table> {
-    let table = lua.create_table_with_capacity(0, 2)?;
-    match result {
-        Ok(value) => {
-            table.raw_set("ok", true)?;
-            table.raw_set("value", value)?;
-        }
-        Err(error) => {
-            table.raw_set("ok", false)?;
-            table.raw_set("error", error.to_string())?;
-        }
-    }
-
-    Ok(table)
-}
-
 pub(super) fn install(lua: &Lua, cowboy: &mlua::Table) -> Result<()> {
     let json = lua.create_table()?;
     json.set(
@@ -115,11 +100,11 @@ pub(super) fn install(lua: &Lua, cowboy: &mlua::Table) -> Result<()> {
     )?;
     json.set(
         "decode",
-        lua.create_function(|lua, text| json_result(lua, decode(lua, text)))?,
+        lua.create_function(|lua, text| result_table(lua, decode(lua, text)))?,
     )?;
     json.set(
         "encode",
-        lua.create_function(|lua, value| json_result(lua, encode(value)))?,
+        lua.create_function(|lua, value| result_table(lua, encode(value)))?,
     )?;
     cowboy.set("json", json)?;
     Ok(())

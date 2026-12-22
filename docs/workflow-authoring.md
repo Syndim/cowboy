@@ -421,7 +421,7 @@ The deterministic prompt regression target writes ten UTF-8 files under the
 directory named by `COWBOY_PROMPT_CAPTURE_DIR`. Each named file is atomically
 replaced so stale captures cannot satisfy comparisons.
 
-### `action.command { program, args, status_map, timeout_ms }`
+### `action.command { program, args, stdin, status_map, timeout_ms }`
 
 Runs one command-line program directly, without a shell. Cowboy passes `program` and `args` to the OS process spawner as an explicit argument vector; it does not interpret quotes, variables, pipes, redirects, globs, or command substitution.
 
@@ -442,8 +442,9 @@ Fields:
 
 - `program` (required): non-empty executable name or path.
 - `args` (optional): array of string arguments; defaults to `{}`.
+- `stdin` (optional): UTF-8 string of at most 64 KiB, sent exactly as supplied before closing the input pipe. Omit it for closed stdin. Cowboy writes the input while draining output. A write error is reported in `stdin_error` and makes `success` false. Cowboy preserves the child's nonzero exit routing and uses the catch-all for a zero exit with a write error. Cowboy does not copy stdin into command result fields, but a program may echo it in its output.
 - `status_map` (optional): table mapping an exit code (integer or numeric-string key) to the output status used for that code. The catch-all `"_"` key covers any exit code without an exact match, plus spawn errors and timeouts, which have no exit code. Defaults to `{ ["0"] = "success", ["_"] = "failed" }`. A `status_map` missing a `"_"` entry falls back to `"failed"` for unmatched codes.
-- `timeout_ms` (optional): positive integer wall-clock deadline covering spawn, parent exit, and full stdout/stderr drain. If either pipe remains open past the deadline, `success = false` and `timed_out = true` even if the parent exited with code 0. Captured prefixes remain available, but incomplete streams are not complete command output. The status still follows `status_map`: a custom `"_" = "success"` can route a timeout to `success`, so downstream steps must check `ctx.prev.fields.success` and `ctx.prev.fields.timed_out` before trusting its output. On Unix Cowboy starts a separate process group and kills it on timeout, capture failure, or cancellation, including descendants that inherited pipes. On Windows Cowboy kills the direct child on timeout or cancellation but cannot guarantee descendant termination.
+- `timeout_ms` (optional): positive integer wall-clock deadline covering spawn, stdin delivery, parent exit, and full stdout/stderr drain. If execution outlasts the deadline, `success = false` and `timed_out = true` even if the parent exited with code 0. Captured prefixes remain available for diagnostics. A custom `"_" = "success"` can route a timeout to `success`, so use the execution fields or the checked command output helper before consuming the output. On Unix Cowboy starts a separate process group and kills it on timeout, capture failure, or cancellation, including descendants that inherited pipes. On Windows Cowboy kills the direct child on timeout or cancellation but cannot guarantee descendant termination.
 
 The host config can restrict programs with top-level `allowed_cmds`, for example
 `allowed_cmds = ["git", "cargo", "/usr/bin/printf"]`. Omitting it allows all
@@ -455,8 +456,8 @@ The same policy applies to child workflows but not ACP agent startup or agent
 commands. Allowed programs can still launch other processes; this is not a
 sandbox. Restart Cowboy to pick up changes to this policy.
 
-The command runs from `RuntimeConfig.cwd`. Workflows cannot override cwd,
-environment, or stdin for this action; stdin is closed. Cowboy clears the child
+The command runs from `RuntimeConfig.cwd` and uses the configured environment
+allowlist. Cowboy clears the child
 environment, then copies only names from top-level `allowed_env` that are
 present in Cowboy's process when the command starts. Omitting the key preserves
 the compatibility default (`PATH`, `PATHEXT`, `SystemRoot`, `USERPROFILE`,
@@ -516,6 +517,19 @@ run_tests:on("success", summarize)
 run_tests:on("failed", diagnose)
 ```
 
+### `cowboy.command.output(previous, options)`
+
+Pass `ctx.prev` to get stdout and stderr from a successful command with complete,
+untruncated output on both streams. The optional `max_stdout_bytes` and
+`max_stderr_bytes` fields set independent nonnegative limits on the returned text.
+
+Success returns `{ ok = true, value = { stdout = ..., stderr = ... } }`.
+Failure returns `{ ok = false, error = code }`. The codes are `invalid_result`,
+`invalid_options`, `timed_out`, `command_failed`, and a stream-specific
+`stdout_*` or `stderr_*` code ending in `truncated`, `incomplete`, or
+`too_large`. Read `ctx.prev.fields.stdout` and `ctx.prev.fields.stderr`
+for diagnostics from a failed command.
+
 ### `cowboy.json.decode(text)` and `cowboy.json.encode(value)`
 
 Both functions return a result table. Success returns `{ ok = true, value = ... }`.
@@ -560,12 +574,12 @@ end
 
 local decode = step("decode")
 decode.run = function(ctx)
-  local output = ctx.prev.fields
-  if not output.success or output.stdout_truncated or output.stdout_incomplete then
-    return action.fail { reason = "Expected complete JSON command output" }
+  local output = cowboy.command.output(ctx.prev)
+  if not output.ok then
+    return action.fail { reason = output.error }
   end
 
-  local result = cowboy.json.decode(output.stdout)
+  local result = cowboy.json.decode(output.value.stdout)
   if not result.ok then
     return action.fail { reason = result.error }
   end

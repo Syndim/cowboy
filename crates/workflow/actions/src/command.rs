@@ -6,12 +6,12 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use cowboy_workflow_core::{
-    ActionResult, CommandAction, ExecutionContext, Result, StepDetail, StepInput, StepOutput,
-    StepRecord, WorkflowError,
+    ActionResult, CommandAction, ExecutionContext, MAX_COMMAND_STDIN_BYTES, Result, StepDetail,
+    StepInput, StepOutput, StepRecord, WorkflowError,
 };
 use serde_json::{Value, json};
-use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::process::Command;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::process::{ChildStdin, Command};
 use tokio::task::JoinHandle;
 use tokio::time;
 #[cfg(unix)]
@@ -171,6 +171,17 @@ impl CommandActionRunner {
                 action.program
             )));
         }
+
+        if action
+            .stdin
+            .as_ref()
+            .is_some_and(|input| input.len() > MAX_COMMAND_STDIN_BYTES)
+        {
+            return Err(WorkflowError::InvalidAction(format!(
+                "command stdin exceeds {MAX_COMMAND_STDIN_BYTES} bytes"
+            )));
+        }
+
         let started_at = Utc::now();
         let timer = Instant::now();
         let program = resolve_program(&action.program, &self.allowed_env);
@@ -179,7 +190,11 @@ impl CommandActionRunner {
             .args(&action.args)
             .current_dir(&self.cwd)
             .env_clear()
-            .stdin(Stdio::null())
+            .stdin(if action.stdin.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
@@ -202,6 +217,14 @@ impl CommandActionRunner {
         })?;
         #[cfg(unix)]
         let mut group_guard = ProcessGroupGuard(Some(group));
+        let stdin = if let Some(input) = action.stdin.as_deref() {
+            let pipe = child.stdin.take().ok_or_else(|| {
+                WorkflowError::InvalidAction("command stdin pipe unavailable".to_string())
+            })?;
+            Some((pipe, input))
+        } else {
+            None
+        };
         let stdout = child.stdout.take().ok_or_else(|| {
             WorkflowError::InvalidAction("command stdout pipe was not captured".to_string())
         })?;
@@ -227,12 +250,13 @@ impl CommandActionRunner {
             stderr_capture.clone(),
         ));
 
-        // The deadline includes parent exit and EOF on both inherited pipes.
+        // Write and drain concurrently so a child can emit output before reading stdin.
         let execution = async {
             tokio::try_join!(
                 async { child.wait().await.map_err(command_io_error) },
                 join_capture(&mut stdout_task.0),
-                join_capture(&mut stderr_task.0)
+                join_capture(&mut stderr_task.0),
+                async { Ok(write_stdin(stdin).await) }
             )
         };
         let result = if let Some(timeout_ms) = action.timeout_ms {
@@ -245,8 +269,10 @@ impl CommandActionRunner {
             Ok(execution.await)
         };
 
-        let (exit_status, stdout, stderr, timed_out) = match result {
-            Ok(Ok((status, stdout, stderr))) => (Some(status), stdout, stderr, false),
+        let (exit_status, stdout, stderr, stdin_error, timed_out) = match result {
+            Ok(Ok((status, stdout, stderr, stdin_error))) => {
+                (Some(status), stdout, stderr, stdin_error, false)
+            }
             failure => {
                 stdout_task.0.abort();
                 stderr_task.0.abort();
@@ -262,6 +288,7 @@ impl CommandActionRunner {
                         None,
                         stdout_capture.lock().unwrap().clone(),
                         stderr_capture.lock().unwrap().clone(),
+                        None,
                         true,
                     ),
                     Ok(Err(err)) => return Err(err),
@@ -285,6 +312,7 @@ impl CommandActionRunner {
                 timed_out,
                 exit_code: exit_status.and_then(|status| status.code()),
                 spawn_error: None,
+                stdin_error,
             },
         )))
     }
@@ -308,6 +336,7 @@ impl CommandActionRunner {
                 timed_out: false,
                 exit_code: None,
                 spawn_error: Some(err.to_string()),
+                stdin_error: None,
             },
         )
     }
@@ -321,10 +350,17 @@ impl CommandActionRunner {
         outcome: CommandOutcome,
     ) -> StepRecord {
         let completed_at = Utc::now();
-        let success =
-            !outcome.timed_out && outcome.spawn_error.is_none() && outcome.exit_code == Some(0);
+        let success = !outcome.timed_out
+            && outcome.spawn_error.is_none()
+            && outcome.stdin_error.is_none()
+            && outcome.exit_code == Some(0);
+        // Preserve a nonzero exit's routing. An incomplete write cannot route
+        // as exit zero even when the child reported success.
+        let status_exit_code = outcome
+            .exit_code
+            .filter(|code| *code != 0 || outcome.stdin_error.is_none());
         let status = action.status_for(
-            outcome.exit_code,
+            status_exit_code,
             outcome.timed_out,
             outcome.spawn_error.is_some(),
         );
@@ -380,6 +416,15 @@ struct CommandOutcome {
     timed_out: bool,
     exit_code: Option<i32>,
     spawn_error: Option<String>,
+    stdin_error: Option<String>,
+}
+
+async fn write_stdin(stdin: Option<(ChildStdin, &str)>) -> Option<String> {
+    let (mut pipe, input) = stdin?;
+    pipe.write_all(input.as_bytes())
+        .await
+        .err()
+        .map(|error| error.to_string())
 }
 
 fn capture_stream<R>(
@@ -451,6 +496,10 @@ fn command_fields(action: &CommandAction, outcome: &CommandOutcome, success: boo
         );
     }
 
+    if action.stdin.is_some() {
+        fields.insert("stdin_error".to_string(), json!(outcome.stdin_error));
+    }
+
     Value::Object(fields)
 }
 
@@ -469,6 +518,10 @@ fn command_body(success: bool, outcome: &CommandOutcome) -> String {
 
     if let Some(spawn_error) = &outcome.spawn_error {
         return spawn_error.clone();
+    }
+
+    if let Some(stdin_error) = &outcome.stdin_error {
+        return stdin_error.clone();
     }
 
     if outcome.timed_out {
@@ -538,6 +591,7 @@ mod tests {
         CommandAction {
             program: program.to_string_lossy().to_string(),
             args,
+            stdin: None,
             fields: Default::default(),
             status_map: BTreeMap::from([
                 ("0".to_string(), "ok".to_string()),
@@ -631,6 +685,66 @@ mod tests {
         );
         assert_eq!(output.fields["stderr"], "");
         assert!(output.body.contains("helper stdout"));
+    }
+
+    #[tokio::test]
+    async fn command_runner_feeds_stdin_while_draining_output() {
+        let _guard = command_test_lock().await;
+        let directory = tempfile::tempdir().unwrap();
+        let program = helper_program(directory.path(), "stdin");
+        let runner = CommandActionRunner::new(directory.path(), Vec::new());
+        let mut command = action(program, helper_args());
+        command.stdin = Some("é".repeat(MAX_COMMAND_STDIN_BYTES / 2));
+        command.timeout_ms = Some(5000);
+
+        let output = command_output(runner.run(command, context()).await.unwrap());
+        assert_eq!(output.status, "ok", "fields: {}", output.fields);
+        assert_eq!(output.fields["stdout_truncated"], true);
+        assert_eq!(output.fields["stdin_error"], Value::Null);
+        assert!(output.fields.get("stdin").is_none());
+    }
+
+    #[tokio::test]
+    async fn command_runner_rejects_oversized_stdin_before_spawning() {
+        let directory = tempfile::tempdir().unwrap();
+        let runner = CommandActionRunner::new(directory.path(), Vec::new());
+        let mut command = action(directory.path().join("missing-command"), Vec::new());
+        command.stdin = Some("x".repeat(MAX_COMMAND_STDIN_BYTES + 1));
+
+        let error = runner.run(command, context()).await.unwrap_err();
+        assert!(error.to_string().contains("stdin exceeds"));
+    }
+
+    #[test]
+    fn stdin_write_error_preserves_nonzero_exit_routing() {
+        let runner = CommandActionRunner::new(".", Vec::new());
+        let mut command = action(PathBuf::from("fixture"), Vec::new());
+        command.stdin = Some("input".to_string());
+        command
+            .status_map
+            .insert("7".to_string(), "rejected".to_string());
+
+        for (code, expected_status) in [(0, "bad"), (7, "rejected")] {
+            let record = runner.record(
+                command.clone(),
+                context(),
+                Utc::now(),
+                Instant::now(),
+                CommandOutcome {
+                    stdout: CapturedStream::default(),
+                    stderr: CapturedStream::default(),
+                    timed_out: false,
+                    exit_code: Some(code),
+                    spawn_error: None,
+                    stdin_error: Some("broken pipe".to_string()),
+                },
+            );
+            let output = record.output.unwrap();
+            assert_eq!(output.status, expected_status);
+            assert_eq!(output.fields["exit_code"], code);
+            assert_eq!(output.fields["success"], false);
+            assert_eq!(output.fields["stdin_error"], "broken pipe");
+        }
     }
 
     #[tokio::test]
@@ -912,6 +1026,7 @@ mod tests {
         let program = helper_program(dir.path(), "slow");
         let runner = CommandActionRunner::new(dir.path(), Vec::new());
         let mut action = action(program, helper_args());
+        action.stdin = Some("x".repeat(MAX_COMMAND_STDIN_BYTES));
         action.timeout_ms = Some(50);
 
         let output = command_output(runner.run(action, context()).await.unwrap());
@@ -1126,6 +1241,18 @@ mod tests {
         match mode.as_str() {
             "success" => {
                 println!("helper stdout");
+            }
+            "stdin" => {
+                use std::io::{Read, Write};
+
+                let mut stdout = std::io::stdout().lock();
+                stdout
+                    .write_all(&vec![b'x'; CAPTURE_LIMIT_BYTES + 1])
+                    .unwrap();
+                stdout.flush().unwrap();
+                let mut input = String::new();
+                std::io::stdin().read_to_string(&mut input).unwrap();
+                assert_eq!(input, "é".repeat(MAX_COMMAND_STDIN_BYTES / 2));
             }
             "failure" => {
                 println!("failure stdout");
