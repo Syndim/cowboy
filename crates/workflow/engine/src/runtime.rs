@@ -2937,7 +2937,10 @@ impl WorkflowRuntime {
         let path = dir.join(format!("{run_id}.json"));
         let raw = serde_json::to_string_pretty(events)
             .map_err(|err| WorkflowError::InvalidAction(err.to_string()))?;
-        fs::write(&path, raw).map_err(|err| WorkflowError::InvalidAction(err.to_string()))?;
+        replace_event_file(&path, |file| {
+            std::io::Write::write_all(file, raw.as_bytes())
+        })
+        .map_err(|err| WorkflowError::InvalidAction(err.to_string()))?;
         tracing::debug!(
             run_id,
             event_count = events.len(),
@@ -3136,6 +3139,20 @@ fn snapshot_from_run(run: &Run) -> WorkflowSourceSnapshot {
 #[cfg(test)]
 fn run_head(run: &Run) -> RunHead {
     RunHead::from_run(run)
+}
+
+fn replace_event_file(
+    path: &Path,
+    write: impl FnOnce(&mut fs::File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let directory = path.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing event directory")
+    })?;
+    let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
+    write(temporary.as_file_mut())?;
+    temporary.as_file().sync_all()?;
+    temporary.persist(path).map_err(|error| error.error)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -6583,6 +6600,30 @@ exit 0
             .find(|summary| summary.run_id == run_id)
             .expect("run summary");
         assert_eq!(summary.topic.as_deref(), Some("Persisted generated topic"));
+    }
+
+    #[test]
+    fn failed_event_replacement_preserves_previous_snapshot() {
+        use std::io::{Error, ErrorKind, Write};
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("run-events.json");
+        let previous = b"[]";
+        fs::write(&path, previous).unwrap();
+
+        let error = replace_event_file(&path, |file| {
+            file.write_all(b"[")?;
+            Err(Error::from(ErrorKind::StorageFull))
+        })
+        .unwrap_err();
+
+        assert_eq!(error.kind(), ErrorKind::StorageFull);
+        assert_eq!(fs::read(&path).unwrap(), previous);
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+
+        let replacement = b"[{}]";
+        replace_event_file(&path, |file| file.write_all(replacement)).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), replacement);
     }
 
     #[tokio::test]

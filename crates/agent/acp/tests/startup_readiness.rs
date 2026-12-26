@@ -178,7 +178,7 @@ fn assert_private_error(error: &anyhow::Error) {
 async fn client_waits_for_split_literal_complete_line_then_initializes_once() {
     let temp = tempfile::tempdir().unwrap();
     let peer = Peer::new(temp.path(), "peer");
-    let mut connect = Box::pin(Client::connect(TransportConfig::Stdio(peer.config.clone())));
+    let mut connect = std::pin::pin!(Client::connect(TransportConfig::Stdio(peer.config.clone())));
     let pid = peer.started(connect.as_mut()).await;
     assert!(!peer.log(pid).exists());
     assert_pending(connect.as_mut()).await;
@@ -222,7 +222,7 @@ async fn ignores_preexisting_and_wrong_pid_logs_until_new_matching_log_is_create
         .join(format!("session_stale_{}", std::process::id()));
     fs::create_dir_all(&stale).unwrap();
     fs::write(stale.join("process-stale.log"), format!("{MARKER}\n")).unwrap();
-    let mut connect = Box::pin(Client::connect(TransportConfig::Stdio(peer.config.clone())));
+    let mut connect = std::pin::pin!(Client::connect(TransportConfig::Stdio(peer.config.clone())));
     let pid = peer.started(connect.as_mut()).await;
 
     peer.write_log(pid + 1, &format!("{MARKER}\n"));
@@ -254,7 +254,7 @@ async fn ignores_preexisting_and_wrong_pid_logs_until_new_matching_log_is_create
 async fn early_exit_before_marker_never_initializes_and_cleans_descendants() {
     let temp = tempfile::tempdir().unwrap();
     let peer = Peer::new(temp.path(), "peer");
-    let mut connect = Box::pin(Client::connect(TransportConfig::Stdio(peer.config.clone())));
+    let mut connect = std::pin::pin!(Client::connect(TransportConfig::Stdio(peer.config.clone())));
     let pid = peer.started(connect.as_mut()).await;
     peer.write_log(pid, "synthetic private log prelude\n");
     peer.assert_no_input();
@@ -280,7 +280,7 @@ async fn one_second_timeout_ignores_unterminated_marker_and_cleans_descendants()
         .unwrap()
         .timeout_seconds = 1;
     let started = Instant::now();
-    let mut connect = Box::pin(Client::connect(TransportConfig::Stdio(peer.config.clone())));
+    let mut connect = std::pin::pin!(Client::connect(TransportConfig::Stdio(peer.config.clone())));
     let pid = peer.started(connect.as_mut()).await;
     peer.write_log(pid, MARKER);
 
@@ -299,7 +299,7 @@ async fn initialize_failure_after_readiness_cleans_owned_descendants() {
     let temp = tempfile::tempdir().unwrap();
     let mut peer = Peer::new(temp.path(), "peer");
     peer.config.env.push(("FAIL_INITIALIZE".into(), "1".into()));
-    let mut connect = Box::pin(Client::connect(TransportConfig::Stdio(peer.config.clone())));
+    let mut connect = std::pin::pin!(Client::connect(TransportConfig::Stdio(peer.config.clone())));
     let pid = peer.started(connect.as_mut()).await;
     peer.assert_no_input();
     peer.write_log(pid, &format!("{MARKER}\n"));
@@ -344,10 +344,10 @@ async fn concurrent_clients_with_shared_log_root_cannot_cross_satisfy_readiness(
     let temp = tempfile::tempdir().unwrap();
     let first = Peer::new(temp.path(), "first");
     let second = Peer::new(temp.path(), "second");
-    let mut first_connect = Box::pin(Client::connect(TransportConfig::Stdio(
+    let mut first_connect = std::pin::pin!(Client::connect(TransportConfig::Stdio(
         first.config.clone(),
     )));
-    let mut second_connect = Box::pin(Client::connect(TransportConfig::Stdio(
+    let mut second_connect = std::pin::pin!(Client::connect(TransportConfig::Stdio(
         second.config.clone(),
     )));
     let (first_pid, second_pid) = tokio::join!(
