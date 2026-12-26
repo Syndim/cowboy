@@ -29,6 +29,7 @@ chrono = { workspace = true, features = ["serde"] }
 fs2.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
+tempfile.workspace = true
 tokio = { workspace = true, features = ["sync", "macros", "rt"] }
 tracing.workspace = true
 uuid = { version = "1", features = ["v4", "v5", "serde"] }
@@ -39,4 +40,3 @@ cowboy-agent-acp.workspace = true
 parking_lot.workspace = true
 mockall = "0.15"
 sqlx.workspace = true
-tempfile.workspace = true
